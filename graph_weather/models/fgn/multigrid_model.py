@@ -7,20 +7,27 @@ from graph_weather.models.fgn.layers.processor import Processor
 from graph_weather.models.gencast.graph.graph_builder import GraphBuilder
 from graph_weather.models.gencast.layers.decoder import Decoder
 from graph_weather.models.gencast.layers.encoder import Encoder
+from graph_weather.models.gencast.layers.modules import MLP
 
 
 class MultiGridFGN(torch.nn.Module):
     """Encode multiple grids, process their shared mesh representation, and decode.
 
-    Each grid has its own encoder and decoder. All encoders project onto a
-    common mesh, their mesh representations are summed, and one processor
-    updates that shared representation.
+    Each input grid has its own encoder, and each output grid has its own
+    decoder. All encoders project onto a common mesh, their mesh
+    representations are summed, and one processor updates that shared
+    representation.
+
+    Output grids can be specified independently of input grids. Independent
+    output grids use learned embeddings of their static geographical
+    features. If output grids are omitted, the model retains the original
+    input-grid resolutions and encoder skip connections.
 
     Args:
-        grid_lons: Longitude coordinates for each grid.
-        grid_lats: Latitude coordinates for each grid.
-        input_features_dims: Number of input features for each grid.
-        output_features_dims: Number of output features for each grid.
+        grid_lons: Longitude coordinates for each input grid.
+        grid_lats: Latitude coordinates for each input grid.
+        input_features_dims: Number of input features for each input grid.
+        output_features_dims: Number of output features for each output grid.
         noise_dimension: Number of noise features supplied to the processor.
         hidden_dims: Hidden dimensions used by encoders, processor and decoders.
         num_blocks: Number of processor transformer blocks.
@@ -29,6 +36,11 @@ class MultiGridFGN(torch.nn.Module):
         num_hops: Number of mesh hops used by the processor graph.
         use_edges_features: Whether to use mesh edge features in the processor.
         scale_factor: Encoder/decoder scale factor.
+        output_grid_lons: Optional longitude coordinates for each output grid.
+            Defaults to the input longitude grids.
+        output_grid_lats: Optional latitude coordinates for each output grid.
+            Defaults to the input latitude grids. Both output coordinate
+            arguments must be provided together.
     """
 
     def __init__(
@@ -45,6 +57,8 @@ class MultiGridFGN(torch.nn.Module):
         num_hops=1,
         use_edges_features=True,
         scale_factor=1.0,
+        output_grid_lons=None,
+        output_grid_lats=None,
     ):
         """Initialize grid-specific encoders and decoders around a shared mesh."""
         super().__init__()
@@ -56,13 +70,37 @@ class MultiGridFGN(torch.nn.Module):
             raise ValueError("Each longitude grid needs a latitude grid.")
         if len(input_features_dims) != num_grids:
             raise ValueError("Each grid needs an input feature dimension.")
-        if len(output_features_dims) != num_grids:
-            raise ValueError("Each grid needs an output feature dimension.")
+
+        if (output_grid_lons is None) != (output_grid_lats is None):
+            raise ValueError("Output longitude and latitude grids must be provided together.")
+
+        independent_outputs = output_grid_lons is not None
+
+        if not independent_outputs:
+            output_grid_lons = grid_lons
+            output_grid_lats = grid_lats
+
+        num_output_grids = len(output_grid_lons)
+
+        if num_output_grids < 1:
+            raise ValueError("At least one output grid is required.")
+
+        if len(output_grid_lats) != num_output_grids:
+            raise ValueError("Each output longitude grid needs a latitude grid.")
+
+        if len(output_features_dims) != num_output_grids:
+            raise ValueError("Each output grid needs an output feature dimension.")
+
         if not hidden_dims:
             raise ValueError("hidden_dims must not be empty.")
 
         self.num_grids = num_grids
         self.grid_shapes = [(len(lon), len(lat)) for lon, lat in zip(grid_lons, grid_lats)]
+        self.independent_outputs = independent_outputs
+        self.num_output_grids = num_output_grids
+        self.output_grid_shapes = [
+            (len(lon), len(lat)) for lon, lat in zip(output_grid_lons, output_grid_lats)
+        ]
         self.input_features_dims = list(input_features_dims)
         self.output_features_dims = list(output_features_dims)
         self.noise_dimension = noise_dimension
@@ -82,16 +120,34 @@ class MultiGridFGN(torch.nn.Module):
 
         # All grid graphs must map onto the same mesh with identical node
         # ordering. Check this before combining their latent representations.
+
+        if self.independent_outputs:
+            output_graph_builders = [
+                GraphBuilder(
+                    grid_lon=lon,
+                    grid_lat=lat,
+                    splits=splits,
+                    num_hops=num_hops,
+                )
+                for lon, lat in zip(output_grid_lons, output_grid_lats)
+            ]
+        else:
+            output_graph_builders = graph_builders
+
         reference = graph_builders[0]
         self._check_shared_mesh(reference, graph_builders[1:])
+
+        if self.independent_outputs:
+            self._check_shared_mesh(reference, output_graph_builders)
 
         self._register_shared_mesh(reference)
 
         self.encoders = torch.nn.ModuleList()
         self.decoders = torch.nn.ModuleList()
+        self.output_grid_embedders = torch.nn.ModuleList()
 
         for i, graphs in enumerate(graph_builders):
-            self._register_grid_graph(i, graphs)
+            self._register_input_grid_graph(i, graphs)
 
             self.encoders.append(
                 Encoder(
@@ -104,6 +160,22 @@ class MultiGridFGN(torch.nn.Module):
                     scale_factor=scale_factor,
                 )
             )
+
+        for i, graphs in enumerate(output_graph_builders):
+            self._register_output_grid_graph(i, graphs)
+
+            if self.independent_outputs:
+                self.output_grid_embedders.append(
+                    MLP(
+                        input_dim=graphs.m2g_graph["grid_nodes"].x.shape[-1],
+                        hidden_dims=hidden_dims,
+                        activation_layer=torch.nn.SiLU,
+                        use_layer_norm=True,
+                        bias=True,
+                        activate_final=False,
+                    )
+                )
+
             self.decoders.append(
                 Decoder(
                     edges_dim=graphs.m2g_edges_dim,
@@ -146,7 +218,7 @@ class MultiGridFGN(torch.nn.Module):
                     if ref_value is None or other_value is None:
                         if ref_value is not other_value:
                             raise ValueError(
-                                "All grids must use identical shared mesh " "features and topology."
+                                "All grids must use identical shared mesh features and topology."
                             )
                     elif ref_value.shape != other_value.shape or not torch.equal(
                         ref_value, other_value
@@ -171,8 +243,8 @@ class MultiGridFGN(torch.nn.Module):
                         persistent=False,
                     )
 
-    def _register_grid_graph(self, index, graphs):
-        """Register graph tensors that belong to one particular grid."""
+    def _register_input_grid_graph(self, index, graphs):
+        """Register grid-to-mesh tensors for an input grid."""
         entries = (
             (f"g2m_grid_nodes_{index}", graphs.g2m_graph["grid_nodes"].x),
             (f"g2m_mesh_nodes_{index}", graphs.g2m_graph["mesh_nodes"].x),
@@ -184,6 +256,14 @@ class MultiGridFGN(torch.nn.Module):
                 f"g2m_edge_index_{index}",
                 graphs.g2m_graph["grid_nodes", "to", "mesh_nodes"].edge_index,
             ),
+        )
+
+        for name, value in entries:
+            self.register_buffer(name, value, persistent=False)
+
+    def _register_output_grid_graph(self, index, graphs):
+        """Register mesh-to-grid tensors for an output grid."""
+        entries = (
             (f"m2g_grid_nodes_{index}", graphs.m2g_graph["grid_nodes"].x),
             (f"m2g_mesh_nodes_{index}", graphs.m2g_graph["mesh_nodes"].x),
             (
@@ -195,6 +275,7 @@ class MultiGridFGN(torch.nn.Module):
                 graphs.m2g_graph["mesh_nodes", "to", "grid_nodes"].edge_index,
             ),
         )
+
         for name, value in entries:
             self.register_buffer(name, value, persistent=False)
 
@@ -292,6 +373,13 @@ class MultiGridFGN(torch.nn.Module):
         )
         return processed.reshape(batch_size, mesh_count, self.latent_dim)
 
+    def _initialize_output_grid(self, index, batch_size):
+        """Embed static geographical features of an independent output grid."""
+        grid_nodes = getattr(self, f"m2g_grid_nodes_{index}")
+        latent_grid = self.output_grid_embedders[index](grid_nodes)
+
+        return latent_grid.unsqueeze(0).expand(batch_size, -1, -1)
+
     def _decode_grid(self, index, latent_mesh, latent_grid):
         batch_size, grid_count, _ = latent_grid.shape
 
@@ -333,11 +421,14 @@ class MultiGridFGN(torch.nn.Module):
         return torch.stack(mesh_latents, dim=0).sum(dim=0)
 
     def forward(self, grid_inputs, num_ensemble=2):
-        """Return one forecast tensor per grid.
+        """Return one forecast tensor per output grid.
 
         Each input has shape [batch, longitude, latitude, features].
         Each returned tensor has shape
         [batch, ensemble, longitude, latitude, output_features].
+
+        Output resolutions follow the configured output grids, which default
+        to the input grids when not explicitly specified.
         """
         if len(grid_inputs) != self.num_grids:
             raise ValueError(f"Expected {self.num_grids} grid inputs, got {len(grid_inputs)}.")
@@ -365,16 +456,28 @@ class MultiGridFGN(torch.nn.Module):
                     f"expected {self.input_features_dims[index]}."
                 )
 
-            flattened_inputs.append(rearrange(grid_input, "b lon lat f -> b (lon lat) f"))
+            if self.independent_outputs:
+                flattened_inputs.append(rearrange(grid_input, "b lon lat f -> b (lat lon) f"))
+            else:
+                flattened_inputs.append(rearrange(grid_input, "b lon lat f -> b (lon lat) f"))
 
         encoded = [
             self._encode_grid(index, features) for index, features in enumerate(flattened_inputs)
         ]
-        latent_grids = [result[0] for result in encoded]
+
         mesh_latents = [result[1] for result in encoded]
         fused_mesh = self._fuse_mesh_latents(mesh_latents)
 
-        outputs = [[] for _ in range(self.num_grids)]
+        if self.independent_outputs:
+            latent_grids = [
+                self._initialize_output_grid(index, batch_size)
+                for index in range(self.num_output_grids)
+            ]
+        else:
+            latent_grids = [result[0] for result in encoded]
+
+        outputs = [[] for _ in range(self.num_output_grids)]
+
         for _ in range(num_ensemble):
             noise = torch.randn(
                 batch_size,
@@ -386,13 +489,23 @@ class MultiGridFGN(torch.nn.Module):
 
             for index, latent_grid in enumerate(latent_grids):
                 decoded = self._decode_grid(index, processed_mesh, latent_grid)
-                lon_count, lat_count = self.grid_shapes[index]
-                decoded = decoded.reshape(
-                    batch_size,
-                    lon_count,
-                    lat_count,
-                    self.output_features_dims[index],
-                )
+                lon_count, lat_count = self.output_grid_shapes[index]
+
+                if self.independent_outputs:
+                    decoded = rearrange(
+                        decoded,
+                        "b (lat lon) f -> b lon lat f",
+                        lat=lat_count,
+                        lon=lon_count,
+                    )
+                else:
+                    decoded = decoded.reshape(
+                        batch_size,
+                        lon_count,
+                        lat_count,
+                        self.output_features_dims[index],
+                    )
+
                 outputs[index].append(decoded)
 
         return [torch.stack(grid_outputs, dim=1) for grid_outputs in outputs]
